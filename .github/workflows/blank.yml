@@ -1,0 +1,704 @@
+name: FuzzingBrain V2 CI-LLM smoke reproduction
+
+on:
+  workflow_dispatch:
+    inputs:
+      fuzzingbrain_ref:
+        description: "FuzzingBrain-V2 git ref to test"
+        required: true
+        default: "main"
+
+      github_model:
+        description: "GitHub Models model id"
+        required: true
+        default: "openai/gpt-4o"
+
+      run_docker_build:
+        description: "Try Docker build"
+        required: true
+        type: boolean
+        default: true
+
+      run_ci_llm_smoke:
+        description: "Run CI-LLM-backed FuzzingBrain smoke test"
+        required: true
+        type: boolean
+        default: true
+
+      smoke_target_repo:
+        description: "Small repo for optional FuzzingBrain smoke run"
+        required: true
+        default: "https://github.com/pnggroup/libpng.git"
+
+      smoke_timeout_minutes:
+        description: "Timeout for FuzzingBrain smoke run"
+        required: true
+        default: "20"
+
+  push:
+    branches: [ main ]
+    paths:
+      - ".github/workflows/fuzzingbrain-v2-ci-llm.yml"
+
+permissions:
+  contents: read
+  models: read
+
+concurrency:
+  group: fuzzingbrain-v2-ci-llm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci-llm-smoke:
+    name: FuzzingBrain V2 CI-LLM smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      FB_REPO: "o2lab/FuzzingBrain-V2"
+      FB_DIR: "FuzzingBrain-V2"
+
+      GITHUB_MODEL: ${{ inputs.github_model }}
+      GITHUB_MODELS_ENDPOINT: "https://models.github.ai/inference/chat/completions"
+
+      # Local OpenAI-compatible proxy exposed by this workflow.
+      CI_LLM_BASE_URL: "http://127.0.0.1:8000/v1"
+      CI_LLM_MODEL_ALIAS: "gpt-4o"
+
+      PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+    steps:
+      - name: Initialize logs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p repro-logs
+
+          {
+            echo "# FuzzingBrain V2 CI-LLM smoke reproduction"
+            echo ""
+            echo "- Date UTC: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "- Runner: ${RUNNER_OS} ${RUNNER_ARCH}"
+            echo "- FuzzingBrain ref: ${{ inputs.fuzzingbrain_ref }}"
+            echo "- GitHub Models model: ${{ inputs.github_model }}"
+            echo "- Docker build: ${{ inputs.run_docker_build }}"
+            echo "- CI-LLM smoke: ${{ inputs.run_ci_llm_smoke }}"
+            echo ""
+            echo "## Stage results"
+          } > repro-logs/summary.md
+
+      - name: Checkout FuzzingBrain V2
+        id: checkout_fb
+        uses: actions/checkout@v4
+        with:
+          repository: o2lab/FuzzingBrain-V2
+          ref: ${{ inputs.fuzzingbrain_ref }}
+          path: FuzzingBrain-V2
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Record repository metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$FB_DIR"
+
+          {
+            echo "## Git metadata"
+            echo ""
+            echo "- Repository: $FB_REPO"
+            echo "- Commit: $(git rev-parse HEAD)"
+            echo "- Requested ref: ${{ inputs.fuzzingbrain_ref }}"
+            echo ""
+            echo "## Top-level files"
+            echo ""
+            find . -maxdepth 2 -type f | sort | sed 's#^\./#- #'
+          } | tee "../repro-logs/repo-metadata.md"
+
+          echo "- checkout: PASS" >> "../repro-logs/summary.md"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "FuzzingBrain-V2/requirements.txt"
+
+      - name: Install Python dependencies
+        id: install_py
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$FB_DIR"
+
+          python -m pip install --upgrade pip setuptools wheel 2>&1 | tee "../repro-logs/pip-upgrade.log"
+
+          if [ -f requirements.txt ]; then
+            python -m pip install -r requirements.txt 2>&1 | tee "../repro-logs/pip-install-requirements.log"
+          else
+            echo "No requirements.txt found" | tee "../repro-logs/pip-install-requirements.log"
+            exit 1
+          fi
+
+          python -m pip install pytest pytest-timeout mongomock ruff requests flask 2>&1 | tee "../repro-logs/pip-install-test-tools.log"
+
+      - name: Mark Python dependency status
+        if: always()
+        shell: bash
+        run: |
+          if [ "${{ steps.install_py.outcome }}" = "success" ]; then
+            echo "- python dependency install: PASS" >> repro-logs/summary.md
+          else
+            echo "- python dependency install: FAIL" >> repro-logs/summary.md
+          fi
+
+      - name: Python syntax compile check
+        id: py_compile
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$FB_DIR"
+
+          targets=""
+          [ -d fuzzingbrain ] && targets="$targets fuzzingbrain"
+          [ -d tests ] && targets="$targets tests"
+          [ -d src ] && targets="$targets src"
+
+          if [ -z "$targets" ]; then
+            echo "No usual Python package/test directories found; compiling all .py files."
+            python -m compileall . 2>&1 | tee "../repro-logs/python-compileall.log"
+          else
+            python -m compileall $targets 2>&1 | tee "../repro-logs/python-compileall.log"
+          fi
+
+      - name: Mark syntax status
+        if: always()
+        shell: bash
+        run: |
+          if [ "${{ steps.py_compile.outcome }}" = "success" ]; then
+            echo "- python compileall: PASS" >> repro-logs/summary.md
+          else
+            echo "- python compileall: FAIL" >> repro-logs/summary.md
+          fi
+
+      - name: Ruff lint check
+        id: ruff
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$FB_DIR"
+
+          python -m ruff check . 2>&1 | tee "../repro-logs/ruff.log"
+
+      - name: Mark lint status
+        if: always()
+        shell: bash
+        run: |
+          if [ "${{ steps.ruff.outcome }}" = "success" ]; then
+            echo "- ruff lint: PASS" >> repro-logs/summary.md
+          else
+            echo "- ruff lint: FAIL" >> repro-logs/summary.md
+          fi
+
+      - name: Unit tests
+        id: pytest
+        shell: bash
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          cd "$FB_DIR"
+
+          if [ -d tests ]; then
+            python -m pytest tests -vv --timeout=300 2>&1 | tee "../repro-logs/pytest.log"
+          else
+            echo "No tests directory found" | tee "../repro-logs/pytest.log"
+            exit 1
+          fi
+
+      - name: Mark unit-test status
+        if: always()
+        shell: bash
+        run: |
+          if [ "${{ steps.pytest.outcome }}" = "success" ]; then
+            echo "- unit tests: PASS" >> repro-logs/summary.md
+          else
+            echo "- unit tests: FAIL" >> repro-logs/summary.md
+          fi
+
+      - name: Verify GitHub Models access with GITHUB_TOKEN
+        id: github_models_probe
+        shell: bash
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+
+          python - <<'PY' 2>&1 | tee repro-logs/github-models-probe.log
+          import json
+          import os
+          import sys
+          import urllib.request
+          import urllib.error
+
+          endpoint = os.environ["GITHUB_MODELS_ENDPOINT"]
+          token = os.environ["GITHUB_TOKEN"]
+          model = os.environ["GITHUB_MODEL"]
+
+          payload = {
+              "model": model,
+              "messages": [
+                  {"role": "system", "content": "You are a CI smoke-test assistant."},
+                  {"role": "user", "content": "Reply with exactly: CI_LLM_OK"}
+              ],
+              "temperature": 0,
+              "max_tokens": 20
+          }
+
+          req = urllib.request.Request(
+              endpoint,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+              method="POST",
+          )
+
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  body = resp.read().decode("utf-8", "replace")
+                  print(body)
+                  data = json.loads(body)
+                  text = data["choices"][0]["message"]["content"]
+                  if "CI_LLM_OK" not in text:
+                      print(f"Unexpected model response: {text!r}", file=sys.stderr)
+                      sys.exit(2)
+          except urllib.error.HTTPError as e:
+              print(f"HTTP error: {e.code}", file=sys.stderr)
+              print(e.read().decode("utf-8", "replace"), file=sys.stderr)
+              sys.exit(1)
+          except Exception as e:
+              print(f"Probe failed: {e}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Mark GitHub Models probe status
+        if: always()
+        shell: bash
+        run: |
+          if [ "${{ steps.github_models_probe.outcome }}" = "success" ]; then
+            echo "- github models GITHUB_TOKEN probe: PASS" >> repro-logs/summary.md
+          else
+            echo "- github models GITHUB_TOKEN probe: FAIL" >> repro-logs/summary.md
+          fi
+
+      - name: Docker diagnostics
+        if: ${{ inputs.run_docker_build }}
+        shell: bash
+        continue-on-error: true
+        run: |
+          {
+            echo "## Docker diagnostics"
+            echo ""
+            docker --version || true
+            docker compose version || true
+            echo ""
+            echo "## Disk"
+            df -h
+            echo ""
+            echo "## Memory"
+            free -h || true
+            echo ""
+            echo "## CPU"
+            nproc || true
+          } | tee repro-logs/docker-diagnostics.log
+
+      - name: Docker Compose config validation
+        id: compose_config
+        if: ${{ inputs.run_docker_build }}
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$FB_DIR"
+
+          if [ -f docker-compose.yml ]; then
+            docker compose config 2>&1 | tee "../repro-logs/docker-compose-config.log"
+          else
+            echo "No docker-compose.yml found" | tee "../repro-logs/docker-compose-config.log"
+            exit 1
+          fi
+
+      - name: Mark Docker Compose config status
+        if: always() && inputs.run_docker_build
+        shell: bash
+        run: |
+          if [ "${{ steps.compose_config.outcome }}" = "success" ]; then
+            echo "- docker compose config: PASS" >> repro-logs/summary.md
+          else
+            echo "- docker compose config: FAIL" >> repro-logs/summary.md
+          fi
+
+      - name: Docker image build
+        id: docker_build
+        if: ${{ inputs.run_docker_build }}
+        shell: bash
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          cd "$FB_DIR"
+
+          if [ -f Dockerfile ]; then
+            docker build --progress=plain --tag fuzzingbrain-v2:gha-ci-llm . 2>&1 | tee "../repro-logs/docker-build.log"
+          else
+            echo "No Dockerfile found" | tee "../repro-logs/docker-build.log"
+            exit 1
+          fi
+
+      - name: Mark Docker build status
+        if: always() && inputs.run_docker_build
+        shell: bash
+        run: |
+          if [ "${{ steps.docker_build.outcome }}" = "success" ]; then
+            echo "- docker build: PASS" >> repro-logs/summary.md
+          else
+            echo "- docker build: FAIL" >> repro-logs/summary.md
+          fi
+
+      - name: Create local OpenAI-compatible proxy to GitHub Models
+        id: create_proxy
+        if: ${{ inputs.run_ci_llm_smoke && steps.github_models_probe.outcome == 'success' }}
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+
+          cat > ci_llm_proxy.py <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.request
+          import urllib.error
+          from flask import Flask, request, Response
+
+          app = Flask(__name__)
+
+          GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
+          GITHUB_MODEL = os.environ["GITHUB_MODEL"]
+          GITHUB_MODELS_ENDPOINT = os.environ["GITHUB_MODELS_ENDPOINT"]
+
+          def forward_to_github_models(payload):
+              payload = dict(payload)
+
+              # Force all model aliases to the selected GitHub Models model.
+              payload["model"] = GITHUB_MODEL
+
+              # Keep CI smoke bounded.
+              payload.setdefault("temperature", 0)
+              payload.setdefault("max_tokens", 1024)
+
+              req = urllib.request.Request(
+                  GITHUB_MODELS_ENDPOINT,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={
+                      "Content-Type": "application/json",
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {GITHUB_TOKEN}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+                  method="POST",
+              )
+
+              try:
+                  with urllib.request.urlopen(req, timeout=180) as resp:
+                      return resp.status, resp.read(), resp.headers.get("Content-Type", "application/json")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read(), "application/json"
+              except Exception as e:
+                  body = json.dumps({"error": {"message": str(e), "type": "ci_llm_proxy_error"}}).encode("utf-8")
+                  return 500, body, "application/json"
+
+          @app.get("/healthz")
+          def healthz():
+              return {"ok": True, "model": GITHUB_MODEL}
+
+          @app.post("/v1/chat/completions")
+          def chat_completions():
+              payload = request.get_json(force=True, silent=False)
+              status, body, content_type = forward_to_github_models(payload)
+              return Response(body, status=status, content_type=content_type)
+
+          @app.post("/chat/completions")
+          def chat_completions_no_v1():
+              payload = request.get_json(force=True, silent=False)
+              status, body, content_type = forward_to_github_models(payload)
+              return Response(body, status=status, content_type=content_type)
+
+          if __name__ == "__main__":
+              port = int(os.environ.get("CI_LLM_PROXY_PORT", "8000"))
+              app.run(host="127.0.0.1", port=port)
+          PY
+
+          echo "Created ci_llm_proxy.py" | tee repro-logs/ci-llm-proxy-create.log
+
+      - name: Start CI LLM proxy
+        id: start_proxy
+        if: ${{ inputs.run_ci_llm_smoke && steps.create_proxy.outcome == 'success' }}
+        shell: bash
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+
+          python ci_llm_proxy.py > repro-logs/ci-llm-proxy-server.log 2>&1 &
+          echo $! > repro-logs/ci-llm-proxy.pid
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/healthz > repro-logs/ci-llm-proxy-health.json; then
+              cat repro-logs/ci-llm-proxy-health.json
+              exit 0
+            fi
+            sleep 1
+          done
+
+          echo "CI LLM proxy did not become healthy"
+          cat repro-logs/ci-llm-proxy-server.log || true
+          exit 1
+
+      - name: Mark CI LLM proxy status
+        if: always() && inputs.run_ci_llm_smoke
+        shell: bash
+        run: |
+          if [ "${{ steps.start_proxy.outcome }}" = "success" ]; then
+            echo "- ci llm openai-compatible proxy: PASS" >> repro-logs/summary.md
+          else
+            echo "- ci llm openai-compatible proxy: FAIL_OR_SKIPPED" >> repro-logs/summary.md
+          fi
+
+      - name: Test local OpenAI-compatible proxy
+        id: local_proxy_probe
+        if: ${{ inputs.run_ci_llm_smoke && steps.start_proxy.outcome == 'success' }}
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+
+          curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ci-llm-placeholder" \
+            -d '{
+              "model": "gpt-4o",
+              "messages": [
+                {"role": "user", "content": "Reply with exactly: LOCAL_PROXY_OK"}
+              ],
+              "temperature": 0,
+              "max_tokens": 20
+            }' 2>&1 | tee repro-logs/local-proxy-probe.log
+
+          grep -q "LOCAL_PROXY_OK" repro-logs/local-proxy-probe.log
+
+      - name: Mark local proxy probe status
+        if: always() && inputs.run_ci_llm_smoke
+        shell: bash
+        run: |
+          if [ "${{ steps.local_proxy_probe.outcome }}" = "success" ]; then
+            echo "- local proxy probe: PASS" >> repro-logs/summary.md
+          else
+            echo "- local proxy probe: FAIL_OR_SKIPPED" >> repro-logs/summary.md
+          fi
+
+      - name: Inspect FuzzingBrain entrypoints and model config hints
+        id: inspect_entrypoints
+        if: ${{ inputs.run_ci_llm_smoke }}
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$FB_DIR"
+
+          {
+            echo "## Entrypoints"
+            echo ""
+            ls -la
+            echo ""
+            echo "## Files likely to mention model/provider/base URL/API keys"
+            echo ""
+            grep -RInE "OPENAI|ANTHROPIC|GEMINI|DEEPSEEK|XAI|base_url|api_base|model|provider|chat/completions" . \
+              --exclude-dir=.git \
+              --exclude-dir=.venv \
+              --exclude='*.pyc' \
+              | head -n 300 || true
+            echo ""
+            echo "## FuzzingBrain.sh"
+            echo ""
+            if [ -f FuzzingBrain.sh ]; then
+              sed -n '1,220p' FuzzingBrain.sh
+            else
+              echo "FuzzingBrain.sh not found"
+            fi
+            echo ""
+            echo "## examples"
+            echo ""
+            if [ -d examples ]; then
+              find examples -maxdepth 3 -type f | sort
+            else
+              echo "examples directory not found"
+            fi
+          } | tee "../repro-logs/entrypoints-and-config-hints.log"
+
+      - name: Prepare CI-LLM env file for FuzzingBrain
+        id: prepare_ci_llm_env
+        if: ${{ inputs.run_ci_llm_smoke && steps.local_proxy_probe.outcome == 'success' }}
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd "$FB_DIR"
+
+          # This deliberately sets many common variable names because the public repo may change
+          # its provider adapter names. The local proxy accepts OpenAI-style requests.
+          cat > .env <<EOF
+          CI=true
+          GITHUB_ACTIONS=true
+
+          # Treat GitHub Models proxy as an OpenAI-compatible endpoint.
+          OPENAI_API_KEY=ci-llm-placeholder
+          OPENAI_BASE_URL=${CI_LLM_BASE_URL}
+          OPENAI_API_BASE=${CI_LLM_BASE_URL}
+          OPENAI_MODEL=${CI_LLM_MODEL_ALIAS}
+          MODEL=${CI_LLM_MODEL_ALIAS}
+          DEFAULT_MODEL=${CI_LLM_MODEL_ALIAS}
+
+          # Some libraries use these names.
+          LLM_API_KEY=ci-llm-placeholder
+          LLM_BASE_URL=${CI_LLM_BASE_URL}
+          LLM_API_BASE=${CI_LLM_BASE_URL}
+          LLM_MODEL=${CI_LLM_MODEL_ALIAS}
+
+          # Provider selectors, if supported.
+          LLM_PROVIDER=openai
+          MODEL_PROVIDER=openai
+          PROVIDER=openai
+
+          # Disable non-CI providers by leaving their keys blank.
+          ANTHROPIC_API_KEY=
+          GEMINI_API_KEY=
+          DEEPSEEK_API_KEY=
+          XAI_API_KEY=
+          EOF
+
+          chmod 600 .env
+          echo "Prepared .env pointing OpenAI-compatible settings to ${CI_LLM_BASE_URL}" | tee "../repro-logs/ci-llm-env.log"
+
+      - name: Optional FuzzingBrain CI-LLM smoke run
+        id: ci_llm_smoke
+        if: ${{ inputs.run_ci_llm_smoke && steps.prepare_ci_llm_env.outcome == 'success' }}
+        shell: bash
+        continue-on-error: true
+        timeout-minutes: ${{ fromJSON(inputs.smoke_timeout_minutes) }}
+        env:
+          OPENAI_API_KEY: "ci-llm-placeholder"
+          OPENAI_BASE_URL: "http://127.0.0.1:8000/v1"
+          OPENAI_API_BASE: "http://127.0.0.1:8000/v1"
+          OPENAI_MODEL: "gpt-4o"
+          MODEL: "gpt-4o"
+          DEFAULT_MODEL: "gpt-4o"
+          LLM_API_KEY: "ci-llm-placeholder"
+          LLM_BASE_URL: "http://127.0.0.1:8000/v1"
+          LLM_API_BASE: "http://127.0.0.1:8000/v1"
+          LLM_MODEL: "gpt-4o"
+          LLM_PROVIDER: "openai"
+          MODEL_PROVIDER: "openai"
+          PROVIDER: "openai"
+        run: |
+          set -o pipefail
+          cd "$FB_DIR"
+
+          echo "Starting CI-LLM smoke run against: ${{ inputs.smoke_target_repo }}"
+          echo "This is not a paper reproduction. It only checks whether the pipeline can use GitHub Models via a local OpenAI-compatible proxy."
+
+          chmod +x FuzzingBrain.sh || true
+
+          if [ -f FuzzingBrain.sh ]; then
+            timeout "${{ inputs.smoke_timeout_minutes }}m" \
+              ./FuzzingBrain.sh "${{ inputs.smoke_target_repo }}" \
+              2>&1 | tee "../repro-logs/fuzzingbrain-ci-llm-smoke.log"
+          else
+            echo "FuzzingBrain.sh not found; cannot run smoke test" | tee "../repro-logs/fuzzingbrain-ci-llm-smoke.log"
+            exit 1
+          fi
+
+      - name: Mark FuzzingBrain CI-LLM smoke status
+        if: always() && inputs.run_ci_llm_smoke
+        shell: bash
+        run: |
+          if [ "${{ steps.ci_llm_smoke.outcome }}" = "success" ]; then
+            echo "- fuzzingbrain ci-llm smoke run: PASS" >> repro-logs/summary.md
+          elif [ "${{ steps.local_proxy_probe.outcome }}" = "success" ]; then
+            echo "- fuzzingbrain ci-llm smoke run: FAIL_OR_TIMEOUT" >> repro-logs/summary.md
+          else
+            echo "- fuzzingbrain ci-llm smoke run: SKIPPED_PROXY_NOT_READY" >> repro-logs/summary.md
+          fi
+
+      - name: Final verdict
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo ""
+            echo "## Interpretation"
+            echo ""
+            echo "This workflow uses GitHub Models through the built-in GITHUB_TOKEN, not external API-key secrets."
+            echo ""
+            echo "What PASS means:"
+            echo ""
+            echo "- GitHub Models probe PASS: CI LLM access works."
+            echo "- Local proxy PASS: OpenAI-compatible endpoint translation works."
+            echo "- FuzzingBrain smoke PASS: FuzzingBrain can start or complete a tiny run using CI LLM."
+            echo ""
+            echo "What it does not prove:"
+            echo ""
+            echo "- It does not reproduce the paper's 36/40 AIxCC result."
+            echo "- It does not reproduce ablation tables."
+            echo "- It does not reproduce zero-day deployment."
+            echo ""
+            echo "Main reasons:"
+            echo ""
+            echo "- The paper experiments depend on AIxCC challenge setup, OSS-Fuzz/libFuzzer, sanitizer validation, long runtimes, and much larger compute/token budgets."
+            echo "- This workflow is intentionally a bounded CI smoke test."
+            echo ""
+            echo "## End-state diagnostics"
+            echo ""
+            echo "### Disk"
+            df -h
+            echo ""
+            echo "### Docker images"
+            docker images || true
+            echo ""
+            echo "### Docker containers"
+            docker ps -a || true
+            echo ""
+            echo "### CI LLM proxy log tail"
+            tail -n 120 repro-logs/ci-llm-proxy-server.log 2>/dev/null || true
+          } >> repro-logs/summary.md
+
+          cat repro-logs/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reproducibility logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzzingbrain-v2-ci-llm-repro-logs
+          path: repro-logs/
+          if-no-files-found: warn
+          retention-days: 14
